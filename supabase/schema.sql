@@ -268,3 +268,253 @@ from (values
 where not exists (
   select 1 from public.gifts g where g.name = v.name
 );
+
+
+-- =========================================================
+-- Huntedxgram: безопасная админ-панель и система подарков
+-- Администратор: morix427@gmail.com
+-- =========================================================
+
+create table if not exists public.huntedxgram_admins (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+alter table public.huntedxgram_admins enable row level security;
+revoke all on public.huntedxgram_admins from anon, authenticated;
+grant select on public.huntedxgram_admins to authenticated;
+
+drop policy if exists "users can see their own admin status" on public.huntedxgram_admins;
+create policy "users can see their own admin status"
+on public.huntedxgram_admins for select to authenticated
+using (user_id = (select auth.uid()));
+
+-- Автоматически назначаем администратора только по точному email.
+-- Работает и для уже зарегистрированного, и для нового аккаунта.
+create or replace function public.huntedxgram_assign_admin_by_email()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if lower(coalesce(new.email, '')) = 'morix427@gmail.com' then
+    insert into public.huntedxgram_admins(user_id)
+    values (new.id)
+    on conflict (user_id) do nothing;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists huntedxgram_admin_signup on auth.users;
+create trigger huntedxgram_admin_signup
+after insert or update of email on auth.users
+for each row execute function public.huntedxgram_assign_admin_by_email();
+
+insert into public.huntedxgram_admins(user_id)
+select id from auth.users
+where lower(email) = 'morix427@gmail.com'
+on conflict (user_id) do nothing;
+
+-- Внутренняя проверка прав администратора. Клиент не может подделать её результат.
+create or replace function public.is_huntedxgram_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1 from public.huntedxgram_admins a
+    where a.user_id = (select auth.uid())
+  );
+$$;
+
+revoke all on function public.is_huntedxgram_admin() from public;
+grant execute on function public.is_huntedxgram_admin() to authenticated;
+
+-- Администратор видит также отключённые подарки в каталоге админки.
+drop policy if exists "admins read all gifts" on public.gifts;
+create policy "admins read all gifts"
+on public.gifts for select to authenticated
+using (public.is_huntedxgram_admin());
+
+-- Выдача/списание внутреннего баланса. Все изменения фиксируются в журнале.
+create or replace function public.admin_adjust_balance(
+  p_user_id uuid,
+  p_currency text,
+  p_amount bigint,
+  p_reason text
+)
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_balance bigint;
+begin
+  if auth.uid() is null or not public.is_huntedxgram_admin() then
+    raise exception 'Admin access required';
+  end if;
+  if p_user_id is null or p_amount is null or p_amount = 0 then
+    raise exception 'Invalid user or amount';
+  end if;
+  if p_currency not in ('stars', 'diamonds') then
+    raise exception 'Unsupported currency';
+  end if;
+  if not exists (select 1 from public.profiles p where p.id = p_user_id) then
+    raise exception 'User not found';
+  end if;
+
+  if p_currency = 'stars' then
+    update public.wallets
+      set stars = stars + p_amount, updated_at = now()
+      where user_id = p_user_id and stars + p_amount >= 0
+      returning stars into v_balance;
+  else
+    update public.wallets
+      set diamonds = diamonds + p_amount, updated_at = now()
+      where user_id = p_user_id and diamonds + p_amount >= 0
+      returning diamonds into v_balance;
+  end if;
+
+  if v_balance is null then
+    raise exception 'Wallet not found or insufficient balance';
+  end if;
+
+  insert into public.wallet_transactions(user_id, currency, amount, description)
+  values (p_user_id, p_currency, p_amount, coalesce(nullif(trim(p_reason), ''), 'Admin adjustment'));
+
+  return v_balance;
+end;
+$$;
+
+revoke all on function public.admin_adjust_balance(uuid, text, bigint, text) from public;
+grant execute on function public.admin_adjust_balance(uuid, text, bigint, text) to authenticated;
+
+-- Создание подарка доступно только администратору.
+create or replace function public.admin_create_gift(
+  p_name text,
+  p_price_stars bigint,
+  p_image_url text
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_id uuid;
+begin
+  if auth.uid() is null or not public.is_huntedxgram_admin() then
+    raise exception 'Admin access required';
+  end if;
+  if nullif(trim(p_name), '') is null or p_price_stars is null or p_price_stars <= 0 then
+    raise exception 'Enter a gift name and a positive Stars price';
+  end if;
+
+  insert into public.gifts(name, price_stars, image_url, active)
+  values (trim(p_name), p_price_stars, nullif(trim(coalesce(p_image_url, '')), ''), true)
+  returning id into v_id;
+
+  return v_id;
+end;
+$$;
+
+revoke all on function public.admin_create_gift(text, bigint, text) from public;
+grant execute on function public.admin_create_gift(text, bigint, text) to authenticated;
+
+-- Включение/скрытие подарка доступно только администратору.
+create or replace function public.admin_toggle_gift(
+  p_gift_id uuid,
+  p_active boolean
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if auth.uid() is null or not public.is_huntedxgram_admin() then
+    raise exception 'Admin access required';
+  end if;
+  if p_gift_id is null or p_active is null then
+    raise exception 'Invalid gift';
+  end if;
+
+  update public.gifts set active = p_active where id = p_gift_id;
+  if not found then
+    raise exception 'Gift not found';
+  end if;
+end;
+$$;
+
+revoke all on function public.admin_toggle_gift(uuid, boolean) from public;
+grant execute on function public.admin_toggle_gift(uuid, boolean) to authenticated;
+
+-- Отправка подарка: атомарное списание Stars и запись в историю.
+create or replace function public.send_gift(
+  p_to_username text,
+  p_gift_id uuid
+)
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_sender uuid := auth.uid();
+  v_recipient uuid;
+  v_price bigint;
+  v_transfer_id bigint;
+begin
+  if v_sender is null then
+    raise exception 'Authentication required';
+  end if;
+  if nullif(trim(coalesce(p_to_username, '')), '') is null or p_gift_id is null then
+    raise exception 'Recipient and gift are required';
+  end if;
+
+  select p.id into v_recipient
+  from public.profiles p
+  where lower(p.username) = lower(trim(regexp_replace(p_to_username, '^@', '')))
+  limit 1;
+
+  if v_recipient is null then
+    raise exception 'User not found';
+  end if;
+  if v_recipient = v_sender then
+    raise exception 'You cannot send a gift to yourself';
+  end if;
+
+  select g.price_stars into v_price
+  from public.gifts g
+  where g.id = p_gift_id and g.active = true;
+
+  if v_price is null or v_price <= 0 then
+    raise exception 'Gift is unavailable';
+  end if;
+
+  update public.wallets
+  set stars = stars - v_price, updated_at = now()
+  where user_id = v_sender and stars >= v_price;
+
+  if not found then
+    raise exception 'Not enough Stars';
+  end if;
+
+  insert into public.wallet_transactions(user_id, currency, amount, description)
+  values (v_sender, 'stars', -v_price, 'Gift sent');
+
+  insert into public.gift_transfers(from_user_id, to_user_id, gift_id)
+  values (v_sender, v_recipient, p_gift_id)
+  returning id into v_transfer_id;
+
+  return v_transfer_id;
+end;
+$$;
+
+revoke all on function public.send_gift(text, uuid) from public;
+grant execute on function public.send_gift(text, uuid) to authenticated;
