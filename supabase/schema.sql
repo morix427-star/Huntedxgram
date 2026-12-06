@@ -518,3 +518,15 @@ $$;
 
 revoke all on function public.send_gift(text, uuid) from public;
 grant execute on function public.send_gift(text, uuid) to authenticated;
+
+-- Создаём профиль и кошелёк для аккаунтов, которые существовали до установки схемы.
+insert into public.profiles(id, display_name)
+select
+  u.id,
+  coalesce(nullif(u.raw_user_meta_data ->> 'display_name', ''), split_part(coalesce(u.email, 'Huntedxgram User'), '@', 1))
+from auth.users u
+on conflict (id) do nothing;
+
+insert into public.wallets(user_id)
+select u.id from auth.users u
+on conflict (user_id) do nothing;
