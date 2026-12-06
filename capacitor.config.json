@@ -1,0 +1,8 @@
+{
+  "appId": "com.huntedxgram.app",
+  "appName": "Huntedxgram",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  }
+}
