@@ -96,3 +96,8 @@ from (values
  ('Лунный кот',3500::bigint)
 ) as v(name,price)
 where not exists(select 1 from public.gifts g where g.name=v.name);
+
+drop policy if exists "admins can read all gifts" on public.gifts;
+create policy "admins can read all gifts" on public.gifts
+for select to authenticated
+using (exists(select 1 from public.huntedxgram_admins a where a.user_id=(select auth.uid())));
